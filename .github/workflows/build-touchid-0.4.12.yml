@@ -60,6 +60,8 @@ jobs:
           sudo xcrun simctl runtime delete all 2>/dev/null || true
           sudo rm -rf /Users/runner/Library/Android /usr/local/share/dotnet /Library/Frameworks/Mono.framework \
             /Library/Java/JavaVirtualMachines/temurin-8* /Users/runner/hostedtoolcache 2>/dev/null || true
+          # Disable Spotlight indexing so mds does not hold mounted APFS seed images during hdiutil detach
+          sudo mdutil -a -i off 2>/dev/null || true
           df -h /
 
       - name: Checkout Dimerry/UniXNU-liuqin (with FPC1264 Touch ID)
@@ -91,6 +93,21 @@ jobs:
           bash scripts/build-mac.sh tools
           # Clean tool download tarballs and conda pkg cache (~3 GB reclaimed)
           rm -rf ../tools/downloads ../tools/mamba/pkgs
+          # Wrap hdiutil detach with retry on macOS EBUSY (exit code 16) during 60x seed-data-grow cycles
+          cat <<'EOF' > ../tools/bin/hdiutil
+          #!/bin/sh
+          if [ "${1:-}" = "detach" ]; then
+            rc=0
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+              /usr/bin/hdiutil "$@" && exit 0
+              rc=$?
+              sleep 1
+            done
+            exit "$rc"
+          fi
+          exec /usr/bin/hdiutil "$@"
+          EOF
+          chmod +x ../tools/bin/hdiutil
           bash scripts/build-mac.sh sources
           bash scripts/build-mac.sh images
           df -h /
@@ -162,7 +179,15 @@ jobs:
           print(f'OK: staged {DST} ({len(extracted)} bytes, sha256={got})')
           PY
 
+      - name: Restore cached TurnipMetal graphics driver (if available)
+        id: cache-turnip
+        uses: actions/cache@v4
+        with:
+          path: mipad/turnip-metal/work/TurnipMetal.bundle
+          key: turnip-metal-v1-${{ inputs.source_ref }}
+
       - name: Build TurnipMetal graphics driver
+        if: steps.cache-turnip.outputs.cache-hit != 'true'
         working-directory: mipad/source
         run: |
           bash scripts/build-mac.sh driver
