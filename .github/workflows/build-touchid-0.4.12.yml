@@ -69,6 +69,14 @@ jobs:
           git -C mipad/source checkout "${{ inputs.source_ref }}"
           git -C mipad/source log -1 --oneline
 
+      - name: Smoke-test Touch ID daemon build (sheng-biometricd) early
+        working-directory: mipad/source
+        run: |
+          python3 scripts/build-fingerprint-app.py /tmp/fp-smoke-test
+          ls -lh /tmp/fp-smoke-test
+          cat /tmp/fp-smoke-test/SHA256SUMS
+          rm -rf /tmp/fp-smoke-test
+
       - name: Download v0.4.11 installer.img as Linux shell base
         run: |
           mkdir -p mipad/base-linux
@@ -77,7 +85,7 @@ jobs:
             -o mipad/base-linux/v0.4.11-installer.img
           shasum -a 256 mipad/base-linux/v0.4.11-installer.img
 
-      - name: Build tools, sources, images, and TurnipMetal driver
+      - name: Build tools, sources, and IPSW images
         working-directory: mipad/source
         run: |
           bash scripts/build-mac.sh tools
@@ -85,6 +93,78 @@ jobs:
           rm -rf ../tools/downloads ../tools/mamba/pkgs
           bash scripts/build-mac.sh sources
           bash scripts/build-mac.sh images
+          df -h /
+
+      - name: Extract verified vpu20_4v.mbn VPU firmware from official v0.4.11 installer.img
+        working-directory: mipad/source
+        run: |
+          export PATH="$PWD/../tools/bin:$PWD/../tools/env/bin:$PWD/../tools/mtools/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+          python3 - <<'PY'
+          import hashlib, struct, subprocess, sys, tempfile, zlib
+          from pathlib import Path
+
+          sys.path[:0] = ['scripts', 'installer/tablet']
+          import start_image, payload
+
+          TARGET_SHA = '3567fd4522323b132ae4dd0f94a34782b2bc6a8c5c5fb51edfdbe364450fc118'
+          IMG = Path('../base-linux/v0.4.11-installer.img')
+          KC = Path('../UniXNU/out/ipsw/26C5035r/kernelcache.decompressed')
+          DST = Path('.cache/firmware/qcom/sm8475/liuqin/vpu20_4v.mbn')
+
+          def archived(data):
+              found, entries, at = [], {}, 0
+              while data[at:at + 6] == b'070701':
+                  fields = [int(data[at + 6 + 8 * i:at + 14 + 8 * i], 16) for i in range(13)]
+                  name = data[at + 110:at + 110 + fields[11] - 1].decode()
+                  body = at + 110 + fields[11]
+                  body += -body % 4
+                  at = body + fields[6]
+                  at += -at % 4
+                  if name == 'TRAILER!!!':
+                      found.append(entries)
+                      entries = {}
+                  else:
+                      entries[name] = (fields[1], data[body:body + fields[6]])
+              return found
+
+          _, _, both, _, _ = start_image.boot_parts(IMG.read_bytes())
+          cpios = archived(subprocess.run(['zstd', '-dcq'], input=both, capture_output=True, check=True).stdout)
+          payload_zst = cpios[1]['pack/payload.zst'][1]
+          with tempfile.TemporaryDirectory() as td:
+              zst_path = Path(td, 'payload.zst')
+              vol_path = Path(td, 'payload.img')
+              zst_path.write_bytes(payload_zst)
+              subprocess.run(['zstd', '-d', '-q', '--long=31', f'--patch-from={KC}', str(zst_path), '-o', str(vol_path)], check=True)
+              fat = payload.Fat(vol_path.read_bytes())
+              addon = fat.read('EFI/UniXNU/Payloads/kernel.macho.gpuaddon')
+          assert addon[:8] == b'NGPUADD2', f'unexpected addon header: {addon[:8]!r}'
+          count = struct.unpack_from('<I', addon, 8)[0]
+          at = 24
+          extracted = None
+          for _ in range(count):
+              n, mode, size, packed = struct.unpack_from('<IIQQ', addon, at)
+              at += 24
+              name = addon[at:at + n - 1].decode()
+              at += (n + 7) & ~7
+              raw = zlib.decompress(addon[at:at + packed])
+              at += (packed + 7) & ~7
+              if name.startswith('firmware/'):
+                  print(f'found in 0.4.11 addon: {name} ({len(raw)} bytes, sha256={hashlib.sha256(raw).hexdigest()})')
+              if name.endswith('vpu20_4v.mbn'):
+                  extracted = raw
+          if extracted is None:
+              raise SystemExit('vpu20_4v.mbn not found in 0.4.11 addon')
+          got = hashlib.sha256(extracted).hexdigest()
+          if got != TARGET_SHA:
+              raise SystemExit(f'vpu20_4v.mbn SHA-256 mismatch: got {got}, expected {TARGET_SHA}')
+          DST.parent.mkdir(parents=True, exist_ok=True)
+          DST.write_bytes(extracted)
+          print(f'OK: staged {DST} ({len(extracted)} bytes, sha256={got})')
+          PY
+
+      - name: Build TurnipMetal graphics driver
+        working-directory: mipad/source
+        run: |
           bash scripts/build-mac.sh driver
           df -h /
 
