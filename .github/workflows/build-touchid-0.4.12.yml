@@ -10,7 +10,7 @@ on:
       source_ref:
         description: Dimerry/UniXNU-liuqin ref to build (includes c1302ca FPC1264 Touch ID)
         type: string
-        default: "c1302ca"
+        default: "c1302ca1f399fa03f24674a42c1e65d635a604ac"
       include_8gb:
         description: Also include 8 GB RAM variant (unneeded for 12 GB Pad 6 Pro; doubles pack time)
         type: boolean
@@ -63,12 +63,11 @@ jobs:
           df -h /
 
       - name: Checkout Dimerry/UniXNU-liuqin (with FPC1264 Touch ID)
-        uses: actions/checkout@v4
-        with:
-          repository: Dimerry/UniXNU-liuqin
-          ref: ${{ inputs.source_ref }}
-          path: mipad/source
-          fetch-depth: 0
+        run: |
+          mkdir -p mipad
+          git clone https://github.com/Dimerry/UniXNU-liuqin.git mipad/source
+          git -C mipad/source checkout "${{ inputs.source_ref }}"
+          git -C mipad/source log -1 --oneline
 
       - name: Download v0.4.11 installer.img as Linux shell base
         run: |
